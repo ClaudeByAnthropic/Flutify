@@ -1,28 +1,39 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../../../core/theme/md3e_shapes.dart';
 import '../../../../l10n/l10n.dart';
 import '../../../../providers/connect_provider.dart';
 import '../../../../providers/playback_provider.dart';
+import '../../../../theme/md3e_shapes.dart';
 import '../../../widgets/connect/connect_actions.dart';
 import '../../../widgets/cover_image.dart';
 
-/// 全屏播放器的大封面：左右拖动切歌（远程模式下发给远程设备）。
+/// The large artwork of the full-screen player: drag left / right to change
+/// tracks (sent to the remote device in remote mode).
 ///
-/// - 拖动时封面跟手平移并轻微旋转、变淡；
-/// - 松手时位移超过封面宽度的 25% 或甩动速度 > 500 即切到下一首（左滑）/ 上一首（右滑），
-///   否则回弹；
-/// - 新封面淡入 + 轻微放大。
+/// - While dragging, the artwork follows the finger with a slight rotation and
+///   fade;
+/// - On release, if it moved more than 25% of the artwork width or was flung
+///   faster than 500, it skips to the next track (swipe left) / previous track
+///   (swipe right), otherwise it bounces back;
+/// - The new artwork fades in with a slight zoom.
 class SwipeableArtwork extends StatefulWidget {
   final String url;
   final double size;
+
+  /// Visual size / [size] (the scale factor of the outer FittedBox).
+  ///
+  /// Finger movement is in screen logical pixels; dividing by this converts it
+  /// into [size]'s coordinate space, so the artwork follows the finger 1:1 and
+  /// the threshold (25%) and clamp map to the correct visual proportions.
+  final double dragScale;
   final Widget? child;
 
   const SwipeableArtwork({
     super.key,
     required this.url,
     required this.size,
+    this.dragScale = 1.0,
     this.child,
   });
 
@@ -35,9 +46,9 @@ class _SwipeableArtworkState extends State<SwipeableArtwork> {
   bool _dragging = false;
 
   void _onUpdate(DragUpdateDetails details) {
-    setState(
-      () => _dx = (_dx + details.delta.dx).clamp(-widget.size, widget.size),
-    );
+    final scale = widget.dragScale;
+    final delta = scale > 0 ? details.delta.dx / scale : details.delta.dx;
+    setState(() => _dx = (_dx + delta).clamp(-widget.size, widget.size));
   }
 
   void _onEnd(DragEndDetails details) {
@@ -47,7 +58,7 @@ class _SwipeableArtworkState extends State<SwipeableArtwork> {
     final previous = _dx > threshold || velocity > 500;
 
     if (ConnectActions.isRemoteNow(context)) {
-      // 远程模式：切歌发给正在使用的远程设备
+      // Remote mode: track changes go to the remote device in use
       final connect = context.read<ConnectProvider>();
       if (next) {
         ConnectActions.run(context, connect.skipNext);
@@ -59,7 +70,7 @@ class _SwipeableArtworkState extends State<SwipeableArtwork> {
       if (next) {
         playback.nextTrack();
       } else if (previous) {
-        playback.previousTrack();
+        playback.previousTrack(allowRestart: false);
       }
     }
     setState(() {
@@ -84,7 +95,8 @@ class _SwipeableArtworkState extends State<SwipeableArtwork> {
         }),
         child: TweenAnimationBuilder<double>(
           tween: Tween(end: _dx),
-          // 拖动中直接跟手；松手后以回弹曲线归位
+          // Follow the finger directly while dragging; after release, settle
+          // back along a bounce curve
           duration: _dragging
               ? Duration.zero
               : const Duration(milliseconds: 320),
@@ -93,10 +105,15 @@ class _SwipeableArtworkState extends State<SwipeableArtwork> {
             final progress = (dx.abs() / size).clamp(0.0, 1.0);
             return Transform.translate(
               offset: Offset(dx, 0),
-              child: Transform.rotate(
-                angle: dx / size * 0.06,
-                child: Opacity(opacity: 1 - progress * 0.5, child: child),
-              ),
+              // At rest, skip the center rotation and translucency, so the
+              // Alignment.center matrix doesn't introduce sub-pixel offsets at
+              // non-integer sizes
+              child: dx == 0
+                  ? child
+                  : Transform.rotate(
+                      angle: dx / size * 0.06,
+                      child: Opacity(opacity: 1 - progress * 0.5, child: child),
+                    ),
             );
           },
           child: Container(

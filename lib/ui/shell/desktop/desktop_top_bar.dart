@@ -9,15 +9,23 @@ import '../../widgets/user_avatar.dart';
 import 'desktop_window.dart';
 import 'window_caption_buttons.dart';
 
-/// 桌面端顶栏（与窗口标题栏合一，高 64）。
+/// Desktop top bar (merged with the window title bar, 56 high).
 ///
-/// 布局：`‹ ›` 后退 / 前进 ─── [⌂] [ 🔍 你想听什么？  Ctrl K ] ─── 头像 · （窗口按钮位）
-/// - 空白处可拖动窗口、双击最大化（[WindowDragArea]）；
-/// - 搜索框居中，输入即切到搜索页；`Ctrl K`（macOS 为 `⌘K`）聚焦；
-/// - 头像打开设置（账号卡片在设置页顶部）。
+/// Layout: `‹ ›` back / forward ─── [⌂] [ 🔍 search box  Ctrl K ] ─── avatar ·
+/// (window button area)
+/// - Empty space drags the window, double-click maximizes ([WindowDragArea]);
+/// - The search box is centered and typing switches to the search page;
+///   `Ctrl K` (`⌘K` on macOS) focuses it;
+/// - The avatar opens settings (the account card is at the top of settings);
+/// - Back / forward, home, the search box and the avatar are all 40px high,
+///   sharing a center line with the native traffic lights.
 ///
-/// macOS：原生交通灯浮在窗口左上角，顶栏左侧为它留白 [DesktopWindow.macTrafficLightsInset]，
-/// 右上角不再为自绘窗口按钮占位（macOS 不渲染自绘按钮）。
+/// macOS: the native traffic lights float at the top left of the window. The
+/// native side aligns them to a 20pt inset (top/bottom equal to the left) and
+/// to the center line of the 40px controls (see
+/// macos/Runner/TrafficLightAligner.swift); the left side of the top bar leaves
+/// [DesktopWindow.macTrafficLightsInset] of room for them. The top right no
+/// longer reserves space for custom window buttons (macOS doesn't render them).
 class DesktopTopBar extends StatelessWidget {
   final ContentHistory history;
   final bool homeSelected;
@@ -42,81 +50,100 @@ class DesktopTopBar extends StatelessWidget {
     required this.onOpenSettings,
   });
 
-  static const double height = 64;
+  static const double height = 56;
+
+  /// Shared height of the top bar's interactive controls (back / forward, home,
+  /// search box, avatar).
+  static const double controlSize = 40;
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final macButtons = DesktopWindow.macNativeWindow;
-    return WindowDragArea(
-      child: SizedBox(
-        height: height,
-        child: Row(
-          children: [
-            // macOS 原生交通灯浮在左上角，顶栏内容为它留白
-            SizedBox(
-              width: macButtons ? DesktopWindow.macTrafficLightsInset : 16,
-            ),
-            ListenableBuilder(
-              listenable: history,
-              builder: (context, _) => Row(
-                children: [
-                  _RoundIconButton(
-                    icon: Icons.chevron_left_rounded,
-                    tooltip: l10n.shellBack,
-                    onPressed: history.canGoBack ? history.back : null,
-                  ),
-                  const SizedBox(width: 8),
-                  _RoundIconButton(
-                    icon: Icons.chevron_right_rounded,
-                    tooltip: l10n.shellForward,
-                    onPressed: history.canGoForward ? history.forward : null,
-                  ),
-                ],
+    return SizedBox(
+      height: height,
+      child: Stack(
+        children: [
+          // The window drag area only receives events on empty space; it must
+          // not be an ancestor of the text field and compete in the text
+          // selection gesture arena.
+          const Positioned.fill(
+            child: WindowDragArea(child: SizedBox.expand()),
+          ),
+          Row(
+            children: [
+              // The native macOS traffic lights float at the top left; leave
+              // room for them.
+              SizedBox(
+                width: macButtons ? DesktopWindow.macTrafficLightsInset : 16,
               ),
-            ),
-            // 中间区域：主页按钮 + 搜索框整体居中，两侧留白都是拖动区
-            Expanded(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 560),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      children: [
-                        _HomeButton(selected: homeSelected, onPressed: onHome),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _SearchField(
-                            controller: searchController,
-                            focusNode: searchFocus,
-                            onChanged: onSearchChanged,
-                            onSubmitted: onSearchSubmitted,
-                            onActivated: onSearchActivated,
+              ListenableBuilder(
+                listenable: history,
+                builder: (context, _) => Row(
+                  children: [
+                    _RoundIconButton(
+                      icon: Icons.chevron_left_rounded,
+                      tooltip: l10n.shellBack,
+                      onPressed: history.canGoBack ? history.back : null,
+                    ),
+                    const SizedBox(width: 8),
+                    _RoundIconButton(
+                      icon: Icons.chevron_right_rounded,
+                      tooltip: l10n.shellForward,
+                      onPressed: history.canGoForward ? history.forward : null,
+                    ),
+                  ],
+                ),
+              ),
+              // Middle area: home button + search box centered as a group; the
+              // empty space on both sides is drag area.
+              Expanded(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 560),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Row(
+                        children: [
+                          _HomeButton(
+                            selected: homeSelected,
+                            onPressed: onHome,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _SearchField(
+                              controller: searchController,
+                              focusNode: searchFocus,
+                              onChanged: onSearchChanged,
+                              onSubmitted: onSearchSubmitted,
+                              onActivated: onSearchActivated,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            _AccountButton(onPressed: onOpenSettings),
-            // 窗口按钮由 WindowFrame 浮在右上角（所有页面都可见），这里只留出位置；
-            // macOS 用原生交通灯，无自绘按钮不占位
-            SizedBox(
-              width: DesktopWindow.enabled && !macButtons
-                  ? 8 + WindowCaptionButtons.width
-                  : 16,
-            ),
-          ],
-        ),
+              _AccountButton(onPressed: onOpenSettings),
+              // WindowFrame floats the window buttons at the top right (visible
+              // on every page); this only reserves their space. macOS uses the
+              // native traffic lights and has no custom buttons, so nothing is
+              // reserved there.
+              SizedBox(
+                width: DesktopWindow.enabled && !macButtons
+                    ? 8 + WindowCaptionButtons.width
+                    : 16,
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
 }
 
-/// 32px 圆形图标按钮（后退 / 前进）；禁用时降低不透明度。
+/// 40px round icon button (back / forward); dimmed when disabled.
 class _RoundIconButton extends StatelessWidget {
   final IconData icon;
   final String tooltip;
@@ -136,19 +163,21 @@ class _RoundIconButton extends StatelessWidget {
       tooltip: tooltip,
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        fixedSize: const Size(32, 32),
-        minimumSize: const Size(32, 32),
+        fixedSize: const Size.square(DesktopTopBar.controlSize),
+        minimumSize: const Size.square(DesktopTopBar.controlSize),
         padding: EdgeInsets.zero,
-        backgroundColor: colorScheme.surface,
+        backgroundColor: colorScheme.surfaceContainerHigh,
         foregroundColor: colorScheme.onSurface,
-        disabledBackgroundColor: colorScheme.surface.withAlpha(140),
+        disabledBackgroundColor: colorScheme.surfaceContainerHigh.withAlpha(
+          140,
+        ),
         disabledForegroundColor: colorScheme.onSurfaceVariant.withAlpha(110),
       ),
     );
   }
 }
 
-/// 48px 主页按钮：选中时实心图标。
+/// 40px home button: filled icon when selected.
 class _HomeButton extends StatelessWidget {
   final bool selected;
   final VoidCallback onPressed;
@@ -159,11 +188,11 @@ class _HomeButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return IconButton(
-      icon: Icon(selected ? Icons.home_filled : Icons.home_outlined, size: 24),
+      icon: Icon(selected ? Icons.home_filled : Icons.home_outlined, size: 22),
       tooltip: context.l10n.shellHome,
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        fixedSize: const Size(48, 48),
+        fixedSize: const Size.square(DesktopTopBar.controlSize),
         backgroundColor: colorScheme.surfaceContainerHigh,
         foregroundColor: selected
             ? colorScheme.onSurface
@@ -173,7 +202,8 @@ class _HomeButton extends StatelessWidget {
   }
 }
 
-/// 胶囊搜索框：悬停 / 聚焦时底色提亮并出现描边；未输入且未聚焦时显示快捷键提示。
+/// Pill-shaped search field: background lightens and a border appears on hover
+/// or focus; shows the shortcut hint when empty and unfocused.
 class _SearchField extends StatefulWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
@@ -230,7 +260,7 @@ class _SearchFieldState extends State<_SearchField> {
       onExit: (_) => setState(() => _hover = false),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
-        height: 48,
+        height: DesktopTopBar.controlSize,
         decoration: ShapeDecoration(
           color: _hover || focused
               ? colorScheme.surfaceContainerHighest
@@ -246,15 +276,15 @@ class _SearchFieldState extends State<_SearchField> {
         ),
         child: Row(
           children: [
-            const SizedBox(width: 14),
+            const SizedBox(width: 12),
             Icon(
               Icons.search_rounded,
-              size: 24,
+              size: 22,
               color: focused
                   ? colorScheme.onSurface
                   : colorScheme.onSurfaceVariant,
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: TextField(
                 controller: widget.controller,
@@ -289,14 +319,15 @@ class _SearchFieldState extends State<_SearchField> {
               )
             else if (!focused)
               Container(
-                margin: const EdgeInsets.only(right: 14),
+                margin: const EdgeInsets.only(right: 12),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
                   border: Border.all(color: colorScheme.outlineVariant),
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Text(
-                  // macOS 显示 ⌘K（见 PlatformShortcuts），其余平台 Ctrl K
+                  // macOS shows ⌘K (see PlatformShortcuts); other platforms
+                  // show Ctrl K.
                   PlatformShortcuts.hintText(l10n.shellSearchShortcut),
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: colorScheme.onSurfaceVariant,
@@ -312,7 +343,8 @@ class _SearchFieldState extends State<_SearchField> {
   }
 }
 
-/// 右上角头像：已登录显示账号头像（无头像时显示昵称首字），未登录显示人形图标。
+/// Top-right avatar: the account avatar when signed in (or the first letter of
+/// the display name if there is no avatar), a person icon when signed out.
 class _AccountButton extends StatelessWidget {
   final VoidCallback onPressed;
 
@@ -331,9 +363,9 @@ class _AccountButton extends StatelessWidget {
           : context.l10n.shellAccountMenu,
       child: IconButton(
         onPressed: onPressed,
-        icon: const UserAvatar(size: 32),
+        icon: const UserAvatar(size: 28),
         style: IconButton.styleFrom(
-          fixedSize: const Size(48, 48),
+          fixedSize: const Size.square(DesktopTopBar.controlSize),
           backgroundColor: colorScheme.surfaceContainerHigh,
           padding: EdgeInsets.zero,
         ),

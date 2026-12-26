@@ -3,15 +3,18 @@ import 'package:provider/provider.dart';
 
 import '../../../l10n/l10n.dart';
 import '../../../providers/playback_provider.dart';
+import '../../widgets/app_button.dart';
 import '../../widgets/content_bottom_spacer.dart';
 import '../../widgets/cover_image.dart';
 
-/// 播放队列列表：正在播放 / 队列中的下一首 / 接下来播放（上下文）。
+/// Queue list: now playing / next in queue / up next (from the context).
 ///
-/// 两个待播列表都支持拖拽排序、左滑移除、点击跳播。
-/// 移动端的 QueueSheet 与桌面端右栏「播放队列」标签共用本组件。
+/// Both upcoming lists support drag to reorder, swipe left to remove and tap to
+/// jump. Shared by the mobile QueueSheet and the "Queue" tab in the desktop
+/// right pane.
 class QueueList extends StatelessWidget {
-  /// 行的水平内边距（底部面板 20，桌面右栏更紧凑）。
+  /// Horizontal padding of the rows (20 in the bottom sheet, tighter in the
+  /// desktop right pane).
   final double horizontalPadding;
 
   const QueueList({super.key, this.horizontalPadding = 20});
@@ -19,7 +22,8 @@ class QueueList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    // 进度不再触发 PlaybackProvider 通知，这里直接 watch 也只会在队列/切歌时重建
+    // Progress no longer triggers PlaybackProvider notifications, so watching
+    // it directly here only rebuilds on queue / track changes
     final playback = context.watch<PlaybackProvider>();
     final current = playback.currentTrack;
     final userQueue = playback.userQueue;
@@ -46,7 +50,10 @@ class QueueList extends StatelessWidget {
           _SectionHeader(
             title: l10n.queueNextInQueue,
             padding: horizontalPadding,
-            action: TextButton(onPressed: playback.clearUserQueue, child: Text(l10n.queueClear)),
+            action: AppButton.text(
+              onPressed: playback.clearUserQueue,
+              child: Text(l10n.queueClear),
+            ),
           ),
           SliverReorderableList(
             itemCount: userQueue.length,
@@ -69,7 +76,9 @@ class QueueList extends StatelessWidget {
 
         if (upNext.isNotEmpty) ...[
           _SectionHeader(
-            title: ctx.isNone ? l10n.queueNextUp : l10n.queueNextFrom(ctx.name),
+            title: ctx.name.isEmpty
+                ? l10n.queueNextUp
+                : l10n.queueNextFrom(ctx.name),
             padding: horizontalPadding,
           ),
           SliverReorderableList(
@@ -95,11 +104,15 @@ class QueueList extends StatelessWidget {
           SliverFillRemaining(
             hasScrollBody: false,
             child: Center(
-              child: Text(l10n.queueEmpty, style: TextStyle(color: colorScheme.onSurfaceVariant)),
+              child: Text(
+                l10n.queueEmpty,
+                style: TextStyle(color: colorScheme.onSurfaceVariant),
+              ),
             ),
           ),
 
-        // 末尾留白随底部播放栏占位（ContentBottomSpacer：MediaQuery 底部 padding + 基础间距）
+        // The trailing space follows the bottom playback bar's footprint
+        // (ContentBottomSpacer: MediaQuery bottom padding + base spacing)
         const ContentBottomSpacer(),
       ],
     );
@@ -111,7 +124,11 @@ class _SectionHeader extends StatelessWidget {
   final Widget? action;
   final double padding;
 
-  const _SectionHeader({required this.title, required this.padding, this.action});
+  const _SectionHeader({
+    required this.title,
+    required this.padding,
+    this.action,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -123,7 +140,9 @@ class _SectionHeader extends StatelessWidget {
             Expanded(
               child: Text(
                 title,
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
+                style: Theme.of(
+                  context,
+                ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -136,7 +155,7 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-/// 可左滑删除、可拖拽排序的队列行。
+/// A queue row that can be swiped left to delete and dragged to reorder.
 class _DismissibleRow extends StatelessWidget {
   final int index;
   final double padding;
@@ -166,8 +185,11 @@ class _DismissibleRow extends StatelessWidget {
       background: Container(
         alignment: Alignment.centerRight,
         padding: const EdgeInsets.only(right: 24),
-        color: Colors.redAccent,
-        child: const Icon(Icons.delete_rounded, color: Colors.white),
+        color: Theme.of(context).colorScheme.errorContainer,
+        child: Icon(
+          Icons.delete_rounded,
+          color: Theme.of(context).colorScheme.onErrorContainer,
+        ),
       ),
       child: Material(
         type: MaterialType.transparency,
@@ -179,9 +201,12 @@ class _DismissibleRow extends StatelessWidget {
           onTap: onTap,
           trailing: ReorderableDragStartListener(
             index: index,
-            child: const Padding(
-              padding: EdgeInsets.all(8.0),
-              child: Icon(Icons.drag_handle_rounded, color: Colors.grey),
+            child: const MouseRegion(
+              cursor: SystemMouseCursors.grab,
+              child: Padding(
+                padding: EdgeInsets.all(8.0),
+                child: Icon(Icons.drag_handle_rounded, color: Colors.grey),
+              ),
             ),
           ),
         ),
@@ -215,10 +240,17 @@ class _QueueRow extends StatelessWidget {
     return ListTile(
       contentPadding: EdgeInsets.only(left: padding, right: 8),
       onTap: onTap,
-      leading: CoverImage(url: coverUrl, size: 44, borderRadius: BorderRadius.circular(6)),
+      leading: CoverImage(
+        url: coverUrl,
+        size: 44,
+        borderRadius: BorderRadius.circular(6),
+      ),
       title: Text(
         title,
-        style: TextStyle(color: highlighted ? colorScheme.primary : colorScheme.onSurface, fontWeight: FontWeight.w700),
+        style: TextStyle(
+          color: highlighted ? colorScheme.primary : colorScheme.onSurface,
+          fontWeight: FontWeight.w600,
+        ),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),

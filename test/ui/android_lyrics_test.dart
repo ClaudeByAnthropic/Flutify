@@ -24,6 +24,8 @@ import 'package:flutify_app/ui/widgets/liquid_glass.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:material_3_expressive/material_3_expressive.dart'
+    show M3ESwitch;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -85,14 +87,14 @@ void main() {
     final audio = FakeAudioPlayerService();
     final playback = PlaybackProvider(
       audio,
-      storage,
+      storage.playback,
       audioLoader: FakeTrackAudioSource(),
     );
     final spotify = SpotifyProvider(
-      FakeSpotifyApiService(storage, lyricsById: {track.id: source}),
-      storage,
+      FakeSpotifyApiService(storage.auth, lyricsById: {track.id: source}),
+      storage.library,
     );
-    final preferences = PreferencesProvider(storage);
+    final preferences = PreferencesProvider(storage.preferences);
     addTearDown(playback.dispose);
     addTearDown(spotify.dispose);
     addTearDown(preferences.dispose);
@@ -311,7 +313,7 @@ void main() {
             audioEngine: audio,
             emePlayer: EmePlayer(),
             spotifyApiService: FakeSpotifyApiService(
-              storage,
+              storage.auth,
               lyricsById: {track.id: lyrics},
             ),
             trackAudioLoader: FakeTrackAudioSource(),
@@ -344,7 +346,17 @@ void main() {
         expect(find.byType(BreathingDots), findsOneWidget);
         expect(find.text('First words'), findsOneWidget);
         expect(find.text('第一句歌词'), findsOneWidget);
-        final buttonRect = tester.getRect(find.byType(LyricsTranslationButton));
+        final hitRect = tester.getRect(find.byType(LyricsTranslationButton));
+        final chip = find.descendant(
+          of: find.byType(LyricsTranslationButton),
+          matching: find.byType(AnimatedContainer),
+        );
+        // Layout aligns the visible chip, not its transparent touch ring.
+        final buttonRect = tester.getRect(chip);
+        expect(hitRect.width, LyricsTranslationButton.playerTapSize);
+        expect(hitRect.height, LyricsTranslationButton.playerTapSize);
+        expect(hitRect.center.dx, closeTo(buttonRect.center.dx, 0.1));
+        expect(hitRect.center.dy, closeTo(buttonRect.center.dy, 0.1));
         if (sheet == 'lyrics sheet') {
           final title = find.descendant(
             of: find.byType(LyricsSheet),
@@ -356,27 +368,27 @@ void main() {
           expect(buttonRect.right, closeTo(cardRect.right, 0.1));
           expect(cardRect.top - buttonRect.bottom, closeTo(6, 0.1));
         } else {
-          final lyricsRect = tester.getRect(
-            find.descendant(
-              of: find.byType(FullPlayerSheet),
-              matching: find.byType(LyricsView),
-            ),
+          final cardRect = tester.getRect(
+            find.byKey(const ValueKey('lyrics-control-card')),
           );
-          expect(buttonRect.right, closeTo(lyricsRect.right - 12, 0.1));
+          expect(buttonRect.right, closeTo(cardRect.right, 0.1));
+          expect(cardRect.top - buttonRect.bottom, closeTo(8, 0.1));
         }
-        expect(buttonRect.width, greaterThanOrEqualTo(48));
-        expect(buttonRect.height, buttonRect.width);
         final decoration =
-            tester
-                    .widget<AnimatedContainer>(
-                      find.descendant(
-                        of: find.byType(LyricsTranslationButton),
-                        matching: find.byType(AnimatedContainer),
-                      ),
-                    )
-                    .decoration
-                as BoxDecoration;
-        expect(decoration.borderRadius, BorderRadius.circular(12));
+            tester.widget<AnimatedContainer>(chip).decoration as BoxDecoration;
+        expect(buttonRect.height, buttonRect.width);
+        expect(buttonRect.width, LyricsTranslationButton.playerChipSize);
+        expect(
+          decoration.borderRadius,
+          BorderRadius.circular(LyricsTranslationButton.playerChipSize / 2),
+        );
+        final icon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byType(LyricsTranslationButton),
+            matching: find.byIcon(Icons.translate_rounded),
+          ),
+        );
+        expect(icon.size, LyricsTranslationButton.playerChipIconSize);
         expect(tester.takeException(), isNull);
         await tester.tap(find.byType(LyricsTranslationButton));
         for (var frame = 0; frame < 8; frame++) {
@@ -411,6 +423,42 @@ void main() {
       await tester.tap(find.byType(LyricsTranslationButton));
       await tester.pumpAndSettle();
       expect(find.text('第一句歌词'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final provider in [LyricsProvider.qqMusic, LyricsProvider.netease]) {
+    testWidgets('bilingual lyrics attribute the actual provider: $provider', (
+      tester,
+    ) async {
+      await pumpLyrics(
+        tester,
+        source: SpotifyLyrics(
+          language: 'en',
+          translationProvider: provider,
+          lines: const [
+            LyricLine(
+              startTimeMs: 1000,
+              words: 'Paper stars',
+              translation: '纸星星',
+            ),
+            LyricLine(
+              startTimeMs: 4000,
+              words: 'Draw a circle',
+              translation: '画一个圆',
+            ),
+          ],
+        ),
+      );
+      final expected = provider == LyricsProvider.qqMusic
+          ? '译词来自 QQ 音乐'
+          : '译词来自网易云音乐社区';
+      final other = provider == LyricsProvider.qqMusic
+          ? '译词来自网易云音乐社区'
+          : '译词来自 QQ 音乐';
+      expect(find.text(expected), findsOneWidget);
+      expect(find.text(other), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -768,7 +816,7 @@ void main() {
     addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({});
     final storage = await StorageService.init();
-    final preferences = PreferencesProvider(storage);
+    final preferences = PreferencesProvider(storage.preferences);
     addTearDown(preferences.dispose);
     await tester.pumpWidget(
       ChangeNotifierProvider.value(
@@ -780,23 +828,27 @@ void main() {
     expect(find.text('社区歌词翻译'), findsOneWidget);
     final communitySwitch = find.descendant(
       of: find.widgetWithText(SettingsSwitchTile, '社区歌词翻译'),
-      matching: find.byType(Switch),
+      matching: find.byType(M3ESwitch),
     );
-    expect(tester.widget<Switch>(communitySwitch).value, isFalse);
+    expect(tester.widget<M3ESwitch>(communitySwitch).value, isFalse);
     await tester.ensureVisible(communitySwitch);
     await tester.pumpAndSettle();
     await tester.tap(communitySwitch);
     await tester.pumpAndSettle();
     expect(preferences.prefs.lyricsBilingual, isTrue);
     expect(
-      AppPreferences.decode(storage.preferencesJson).lyricsBilingual,
+      AppPreferences.decode(
+        storage.preferences.preferencesJson,
+      ).lyricsBilingual,
       isTrue,
     );
     await tester.tap(communitySwitch);
     await tester.pumpAndSettle();
     expect(preferences.prefs.lyricsBilingual, isFalse);
     expect(
-      AppPreferences.decode(storage.preferencesJson).lyricsBilingual,
+      AppPreferences.decode(
+        storage.preferences.preferencesJson,
+      ).lyricsBilingual,
       isFalse,
     );
     expect(tester.takeException(), isNull);

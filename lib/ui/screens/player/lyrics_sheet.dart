@@ -1,26 +1,31 @@
 import 'package:flutter/material.dart';
-import '../../../core/theme/flutify_tokens.dart';
+
 import '../../../l10n/l10n.dart';
 import '../../../models/track.dart';
+import '../../../theme/flutify_tokens.dart';
+import '../../widgets/app_modal.dart';
 import '../../widgets/connect/now_playing_source.dart';
 import '../../widgets/cover_image.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/liquid_glass.dart';
+import '../../widgets/lyrics_keep_awake.dart';
 import '../../widgets/player_controls.dart';
 import 'lyrics/lyrics_backdrop.dart';
 import 'lyrics/lyrics_glass_controls.dart';
-import 'lyrics/lyrics_view.dart';
 import 'lyrics/lyrics_translation_controls.dart';
+import 'lyrics/lyrics_view.dart';
 import 'player_modal.dart';
 
-/// 同步歌词面板（Apple Music iOS 风格，手机 / 窄窗口使用）。
-/// 遥控远程设备时同样可用（手机上点远程迷你播放器即打开它）。
+/// Synced lyrics panel (Apple Music iOS style, used on phones / narrow
+/// windows). Also available when driving a remote device (tapping the remote
+/// mini player on a phone opens it).
 ///
-/// 层级（自下而上）：
-/// 1. 流动封面背景 [LyricsBackdrop]；
-/// 2. 歌词滚动区 [LyricsView]，可从上下两块玻璃下方滚过；
-/// 3. 顶部液态玻璃信息胶囊（封面 / 歌名 / 关闭）；
-/// 4. 底部液态玻璃控制台 [LyricsGlassControls]。
+/// Layers (bottom to top):
+/// 1. The flowing artwork background [LyricsBackdrop];
+/// 2. The scrolling lyrics area [LyricsView], which can scroll under both glass
+///    panels;
+/// 3. The liquid-glass info capsule at the top (artwork / title / close);
+/// 4. The liquid-glass control panel at the bottom [LyricsGlassControls].
 class LyricsSheet extends StatelessWidget {
   const LyricsSheet({super.key});
 
@@ -29,7 +34,7 @@ class LyricsSheet extends StatelessWidget {
 
   static Future<void> show(BuildContext context) =>
       PlayerModal.show(context, (captureRoute) {
-        return showModalBottomSheet(
+        return showAppBottomSheet(
           context: context,
           useRootNavigator: true,
           isScrollControlled: true,
@@ -45,7 +50,8 @@ class LyricsSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 遥控远程设备时展示远程曲目，歌词按远程进度滚动、控制台作用于远程设备
+    // When driving a remote device, show the remote track; lyrics follow the
+    // remote position and the controls act on the remote device
     final remote = NowPlayingSource.isRemote(context);
     final track = NowPlayingSource.track(context);
     final bottomSafe = MediaQuery.paddingOf(context).bottom;
@@ -71,12 +77,15 @@ class LyricsSheet extends StatelessWidget {
                   ),
                 )
               else
-                LyricsView(
-                  key: ValueKey((track.id, remote)),
-                  track: track,
-                  remote: remote,
-                  topInset: _headerHeight,
-                  bottomInset: _controlsHeight + bottomSafe,
+                LyricsKeepAwake(
+                  child: LyricsView(
+                    appleMusicStyle: true,
+                    key: ValueKey((track.id, remote)),
+                    track: track,
+                    remote: remote,
+                    topInset: _headerHeight,
+                    bottomInset: _controlsHeight + bottomSafe,
+                  ),
                 ),
               Positioned(
                 left: 0,
@@ -99,7 +108,7 @@ class LyricsSheet extends StatelessWidget {
   }
 }
 
-/// 顶部：拖拽条 + 玻璃信息胶囊。
+/// Top: drag handle + glass info capsule.
 class _Header extends StatelessWidget {
   final SpotifyTrack? track;
 
@@ -117,6 +126,7 @@ class _Header extends StatelessWidget {
             height: 48,
             child: Stack(
               alignment: Alignment.center,
+              clipBehavior: Clip.none,
               children: [
                 Container(
                   width: 36,
@@ -127,10 +137,11 @@ class _Header extends StatelessWidget {
                   ),
                 ),
                 if (track != null)
+                  // Visible 40 chip: right edge on the card, bottom 6 above it.
                   const Positioned(
-                    top: 0,
-                    right: 0,
-                    child: LyricsTranslationButton(),
+                    top: LyricsTranslationButton.playerTapInset,
+                    right: -LyricsTranslationButton.playerTapInset,
+                    child: LyricsTranslationButton.player(),
                   ),
               ],
             ),
@@ -156,7 +167,7 @@ class _Header extends StatelessWidget {
                         track?.name ?? context.l10n.lyricsTitle,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w600,
                           fontSize: 15,
                         ),
                         maxLines: 1,

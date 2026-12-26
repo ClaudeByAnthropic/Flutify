@@ -1,36 +1,99 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:material_3_expressive/material_3_expressive.dart'
+    show M3EButtonStyle;
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/platform/flutify_platform.dart';
 import '../../../l10n/l10n.dart';
-
 import '../../../providers/auth_provider.dart';
+import '../../../services/auth/auth_constants.dart';
+import '../../../services/auth/login_region_check.dart';
 import '../../../services/auth/web_login_flow.dart';
+import '../../../services/auth/web_token_exception.dart';
 import '../../../services/auth/web_token_service.dart';
+import '../../../services/auth/webview_error_logger.dart';
 import '../../../services/eme/eme_player.dart';
 import '../../shell/desktop/desktop_window.dart';
+import '../../shell/desktop/window_frame.dart';
+import '../../widgets/app_button.dart';
+import '../../widgets/flutify_progress.dart';
+import 'linux_web_login_screen.dart';
+import 'manual_login_screen.dart';
 
 export '../../../services/auth/web_login_flow.dart' show WebLoginStage;
 
-/// 统一登录页：在内嵌 WebView2 里完成一次 Web 登录，其余全部自动收尾。
+/// Unified sign-in page: one web sign-in in an embedded WebView2, with
+/// everything else wrapped up automatically.
 ///
-/// 1. 用户在 WebView 里登录 open.spotify.com（唯一有感知的一步）；
-/// 2. 登录完成自动捕获 `sp_dc`（Web 会话凭据，httpOnly）并铸 Web token——**自动获取需要的内容**；
-/// 3. 桌面 OAuth 若还没做，**后台无感补上**：同一 WebView 会话打开授权页（已登录自动过），
-///    回环收 code、换令牌，全程不需要用户操作。
+/// 1. The user signs in to open.spotify.com in the WebView (the only visible
+///    step);
+/// 2. Once signed in, `sp_dc` (the web session credential, httpOnly) is
+///    captured automatically and a web token is minted: **everything needed
+///    is fetched automatically**;
+/// 3. If desktop OAuth is not done yet, it is **filled in silently in the
+///    background**: the same WebView session opens the authorization page
+///    (passes automatically when signed in), the loopback receives the code
+///    and exchanges it for tokens, with no user action needed.
 ///
-/// sp_dc 是铸造「Web 播放器 access_token」（Widevine 真密钥所需）的唯一凭据；
-/// 桌面 OAuth 管媒体库 / API / Connect。一次登录两样都齐。
+/// sp_dc is the only credential for minting the "web player access_token"
+/// (needed for the real Widevine keys); desktop OAuth covers the library /
+/// API / Connect. One sign-in provides both.
 ///
-/// 性能说明：这是**用户主动打开的一次性登录页**，不是后台常驻渲染 open.spotify.com；
-/// 登录完成即销毁 WebView。
-class WebLoginScreen extends StatefulWidget {
-  const WebLoginScreen({super.key});
+/// Performance note: this is a **one-off sign-in page the user opens
+/// deliberately**, not a background-resident render of open.spotify.com; the
+/// WebView is destroyed once sign-in completes.
+/// Only fetch response bodies with status >=400 on accounts.spotify.com are
+/// captured (Android WebView's onReceivedHttpError cannot get the body);
+/// they are redacted and written to the log via console.error to help
+/// pinpoint the cause of 400s.
+const String _kAccountsFetchErrorLogScript = r'''
+(() => {
+  if (window.__flutifyFetchErrHooked) return;
+  window.__flutifyFetchErrHooked = true;
+  if (location.hostname !== 'accounts.spotify.com' || typeof window.fetch !== 'function') return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function(input, init) {
+    const res = await origFetch(input, init);
+    try {
+      if (res && res.status >= 400) {
+        const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+        const u = new URL(rawUrl, location.href);
+        if (u.hostname === 'accounts.spotify.com') {
+          const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          res.clone().text().then((txt) => {
+            const clean = String(txt || '').replace(/\s+/g, ' ').slice(0, 300);
+            console.error('[fetch-err] ' + method + ' ' + u.pathname + ' status=' + res.status + ' body=' + clean);
+          }).catch(() => {});
+        }
+      }
+    } catch (_) {}
+    return res;
+  };
+})();
+''';
 
-  /// 打开统一登录页。返回登录结果（用户取消 / 跳过返回 null）。
+class WebLoginScreen extends StatefulWidget {
+  const WebLoginScreen({super.key, this.regionProbe});
+
+  /// Network region check before sign-in; by default reads the Cloudflare
+  /// trace inside the WebView (see [LoginRegionCheck]); tests can inject one.
+  final LoginRegionProbe? regionProbe;
+
+  /// Opens the unified sign-in page. Returns the sign-in result (null when
+  /// the user cancels / skips).
   static Future<WebLoginResult?> open(BuildContext context) {
+    // Linux has no embedded WebView: grab sp_dc with the system Chrome (see
+    // LinuxWebLoginScreen).
+    if (FlutifyPlatform.isLinuxDesktop) {
+      return LinuxWebLoginScreen.open(context);
+    }
     return Navigator.of(context, rootNavigator: true).push<WebLoginResult?>(
       MaterialPageRoute(
         fullscreenDialog: true,
@@ -43,11 +106,11 @@ class WebLoginScreen extends StatefulWidget {
   State<WebLoginScreen> createState() => _WebLoginScreenState();
 }
 
-/// 登录结果：[spDc] 非空即 Web 会话已就绪；[desktopAuthorized] 表示桌面 OAuth 也已完成。
+/// Sign-in result: a non-empty [spDc] means the web session is ready (global
+/// sign-in has completed as well).
 class WebLoginResult {
   final String? spDc;
-  final bool desktopAuthorized;
-  const WebLoginResult({this.spDc, this.desktopAuthorized = false});
+  const WebLoginResult({this.spDc});
 
   bool get webSignedIn => spDc != null && spDc!.isNotEmpty;
 }
@@ -55,74 +118,125 @@ class WebLoginResult {
 class _WebLoginScreenState extends State<WebLoginScreen> {
   InAppWebViewController? _controller;
   late final WebLoginFlow _flow;
-  AuthProvider? _auth;
+  late final WebTokenService _tokens;
+  bool _sessionRejected = false;
+  bool _webViewReady = false;
+  bool _preparingLogin = false;
+  String? _preparationError;
+  int _pageRevision = 0;
+
+  /// Network region check before sign-in: the latest result, whether a check
+  /// is running, and whether the user chose to force-skip.
+  LoginRegion? _region;
+  bool _regionChecking = false;
+  bool _regionSkipped = false;
+  Timer? _regionWatchTimer;
+
+  /// Interval for rechecking the egress region during sign-in: if it
+  /// switches to a mainland China egress midway, the WebView is destroyed
+  /// immediately and a notice is shown.
+  static const Duration _regionWatchInterval = Duration(seconds: 45);
+
+  bool get _regionBlocked =>
+      !_regionSkipped && (_region?.isMainlandChina ?? false);
+
+  LoginRegionProbe get _probeRegion =>
+      widget.regionProbe ??
+      () => LoginRegionCheck.detect(environment: EmePlayer.cachedEnvironment);
 
   Timer? _pollTimer;
   Timer? _consentTimer;
-  Timer? _revealTimer;
 
-  /// 页面已结束（pop 过），后续回调全部忽略。
+  /// The page has ended (been popped); all later callbacks are ignored.
   bool _done = false;
 
-  /// 后台桌面授权是否已露出 WebView（自动过不去时兜底让用户手点「同意」）。
-  bool _revealed = false;
+  /// How many times Spotify refused to mint a token (401) on this page.
+  int _rejectedMints = 0;
 
-  /// 最近一次页面地址（同意页自动点击的判定依据）。
+  /// The most recent page URL (the basis for auto-clicking the consent page).
   String? _currentUrl;
 
-  /// 桌面授权阶段的兜底等待：超过该时长仍没完成就露出 WebView 让用户手动确认。
-  static const Duration _manualFallbackDelay = Duration(seconds: 12);
+  /// WebView UA for the current platform: Android uses the cleaned-up system
+  /// WebView mobile UA (avoiding Client Hints conflicts); other platforms use
+  /// the matching desktop Chrome UA for their OS.
+  String _webViewUserAgent = SpotifyAuthConstants.webUserAgent;
+
+  /// Sign-in popups get their own window on Android (see [_openPopup]);
+  /// other platforms keep their current behavior.
+  bool get _androidPopups => !kIsWeb && Platform.isAndroid;
+
+  /// Chrome major version of the Android System WebView when it is older
+  /// than [SpotifyAuthConstants.minLoginWebViewMajor]; null otherwise.
+  int? _outdatedWebViewMajor;
 
   @override
   void initState() {
     super.initState();
     final tokens = context.read<WebTokenService>();
+    _tokens = tokens;
     final auth = context.read<AuthProvider?>();
-    _auth = auth;
     _flow = WebLoginFlow(
-      // 关键：CookieManager 必须与 WebView 同一个 WebViewEnvironment。
-      // 用默认环境会与 EME 的自定义环境（同 user data 目录、不同浏览器参数）冲突，
-      // 创建即 ERROR_INVALID_STATE，读 cookie 永远抛异常 —— 登录完卡在 open.spotify.com 的根因。
+      // Key point: CookieManager must use the same WebViewEnvironment as the
+      // WebView. Using the default environment conflicts with EME's custom
+      // environment (same user data directory, different browser
+      // arguments): creation fails with ERROR_INVALID_STATE and reading
+      // cookies always throws, which was the root cause of sign-in getting
+      // stuck on open.spotify.com.
       readSpDc: _readSpDc,
       saveSpDc: tokens.setSpDc,
-      prepareWebToken: () =>
-          tokens.mintAccessToken().timeout(const Duration(seconds: 15)),
-      // 没有 AuthProvider（测试）时视为桌面已登录，只做 Web 会话部分
-      desktopSignedIn: () => auth?.isSignedIn ?? true,
-      beginDesktopOAuth: () async => auth?.beginOAuth(),
-      cancelDesktopOAuth: () async => auth?.cancelOAuth(),
-      onAuthorizeUrl: _loadAuthorizeUrl,
-      onFinished: (_) => _finish(
-        WebLoginResult(
-          spDc: _flow.spDc,
-          desktopAuthorized: _flow.desktopAuthorized,
-        ),
-      ),
+      prepareWebToken: () async {
+        try {
+          await tokens
+              .mintForLogin(fetchInPage: _fetchInPage)
+              .timeout(const Duration(seconds: 30));
+        } on WebTokenHttpException catch (e) {
+          // Keep the cookie after the first refusal so "Retry" does not
+          // require signing in again; only two refusals in a row count as an
+          // invalid session, clearing the cookie so the user can switch
+          // accounts or sign in again
+          if (e.statusCode == 401 && ++_rejectedMints >= 2) {
+            unawaited(tokens.rejectSession());
+          }
+          rethrow;
+        }
+        await auth?.completeWebSignIn();
+      },
+      onFinished: (_) => _finish(WebLoginResult(spDc: _flow.spDc)),
     );
     _flow.addListener(_onFlowChanged);
-    auth?.addListener(_onAuthChanged);
-    // 兜底：每 2 秒推一次流程（读 sp_dc 的轮询；跳转路径不固定，不能只靠导航事件）
+    tokens.sessionInvalidated.addListener(_onSessionInvalidated);
+    tokens.addCookieCleanupHook(_stopRejectedWebView);
+    // Fallback: advance the flow every 2 seconds (polling for sp_dc; the
+    // redirect path is not fixed, so navigation events alone are not
+    // enough)
     _pollTimer = Timer.periodic(
       const Duration(seconds: 2),
       (_) => _flow.poll(),
     );
-    // 同意页自动点击：React 页面的按钮晚于 onLoadStop 渲染，按小周期多试几次
+    // Consent page auto-click: the React page's buttons render after
+    // onLoadStop, so try several times on a short cycle
     _consentTimer = Timer.periodic(
       const Duration(milliseconds: 900),
       (_) => _tryAutoApprove(),
     );
-    // 立即跑一次（WebView 会话里可能已经登录过）
-    unawaited(_flow.poll());
+    _regionWatchTimer = Timer.periodic(
+      _regionWatchInterval,
+      (_) => _watchRegion(),
+    );
+    // Only allow creating the WebView after clearing the cookies of the last
+    // invalid session and confirming the egress region.
+    unawaited(_prepareLoginPage());
   }
 
   @override
   void dispose() {
     _pollTimer?.cancel();
     _consentTimer?.cancel();
-    _revealTimer?.cancel();
+    _regionWatchTimer?.cancel();
     _flow.removeListener(_onFlowChanged);
-    _auth?.removeListener(_onAuthChanged);
-    // 关页时放弃未完成的桌面授权，避免回环端口在后台悬挂
+    _tokens.sessionInvalidated.removeListener(_onSessionInvalidated);
+    _tokens.removeCookieCleanupHook(_stopRejectedWebView);
+    // Async results that arrive after the page closes are always dropped
     unawaited(_flow.cancel());
     _flow.dispose();
     super.dispose();
@@ -131,11 +245,46 @@ class _WebLoginScreenState extends State<WebLoginScreen> {
   void _finish(WebLoginResult? result) {
     if (_done || !mounted) return;
     _done = true;
-    Navigator.of(context, rootNavigator: true).pop(result);
+    final navigator = Navigator.of(context, rootNavigator: true);
+    // A sign-in popup may still sit on top (e.g. the cookie landed while it
+    // was open): drop it so the pop below closes this page.
+    final popup = _popupRoute;
+    _popupRoute = null;
+    if (popup != null && popup.isActive) navigator.removeRoute(popup);
+    navigator.pop(result);
+  }
+
+  /// Manual sign-in with a pasted sp_dc; closes this page once it succeeds.
+  Future<void> _openManualLogin() async {
+    final result = await ManualLoginScreen.open(context);
+    if (result != null && result.webSignedIn) _finish(result);
+  }
+
+  /// The route showing a sign-in popup ([_openPopup]), while one is open.
+  Route<void>? _popupRoute;
+
+  /// Opens a window that the sign-in page asked for (Apple / Google sign-in
+  /// may use a popup that reports back through `window.opener`). Android
+  /// only: without this the popup replaces the sign-in page itself and the
+  /// sign-in never returns (issue #133).
+  Future<bool> _openPopup(CreateWindowAction action) async {
+    if (!mounted || _done || (_popupRoute?.isActive ?? false)) return false;
+    final route = MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) =>
+          _LoginPopupPage(action: action, userAgent: _webViewUserAgent),
+    );
+    _popupRoute = route;
+    unawaited(
+      Navigator.of(context, rootNavigator: true).push(route).whenComplete(() {
+        if (identical(_popupRoute, route)) _popupRoute = null;
+      }),
+    );
+    return true;
   }
 
   // ---------------------------------------------------------------------------
-  // 流程推进
+  // Advancing the flow
   // ---------------------------------------------------------------------------
 
   void _onFlowChanged() {
@@ -143,21 +292,188 @@ class _WebLoginScreenState extends State<WebLoginScreen> {
     setState(() {});
   }
 
-  /// AuthProvider 状态 → 流程：已登录即桌面授权完成；失败带错误信息回流程。
-  void _onAuthChanged() {
-    final auth = _auth;
-    if (auth == null || _done) return;
-    if (auth.isSignedIn) {
-      _flow.onDesktopAuthorized();
-    } else if (_flow.waitingForDesktop &&
-        auth.status == AuthStatus.signedOut &&
-        (auth.error?.isNotEmpty ?? false)) {
-      _flow.onDesktopFailed(auth.error!);
+  void _onSessionInvalidated() {
+    if (!mounted || _done) return;
+    ++_pageRevision;
+    _sessionRejected = true;
+    _webViewReady = false;
+    _currentUrl = null;
+    _flow.invalidateSession();
+  }
+
+  Future<void> _stopRejectedWebView() async {
+    if (!mounted || _done) return;
+    try {
+      await _controller?.stopLoading();
+    } catch (_) {}
+    // Let Flutter dispose the old login page before clearing cookies, so its
+    // pending navigation cannot immediately refill the cookie store.
+    await WidgetsBinding.instance.endOfFrame.timeout(
+      const Duration(seconds: 5),
+    );
+    _controller = null;
+  }
+
+  Future<void> _retry() => _prepareLoginPage(retry: true);
+
+  /// The system browser (on a head unit usually much newer than its WebView)
+  /// can open Spotify's password page; the old WebView here cannot complete
+  /// Apple / Google sign-in.
+  Future<void> _openPasswordReset() async {
+    try {
+      await launchUrl(
+        Uri.parse(SpotifyAuthConstants.passwordResetUrl),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _prepareLoginPage({bool retry = false}) async {
+    if (_preparingLogin) return;
+    final revision = _pageRevision;
+    _preparingLogin = true;
+    try {
+      await _tokens.prepareForLogin();
+      if (!mounted || _done || revision != _pageRevision) return;
+      await EmePlayer.ensureEnvironment();
+      if (!mounted || _done || revision != _pageRevision) return;
+      if (!kIsWeb && Platform.isAndroid) {
+        await _resolveAndroidUserAgent();
+        if (!mounted || _done || revision != _pageRevision) return;
+      }
+      // Confirm the egress region before loading the sign-in page; with a
+      // mainland China egress, do not create the WebView and wait for the
+      // user to choose
+      if (!_regionSkipped && !await _checkRegion(revision)) return;
+      setState(() {
+        _sessionRejected = false;
+        _webViewReady = true;
+        _preparationError = null;
+      });
+      if (retry) await _flow.retry();
+      if (!mounted || _done || revision != _pageRevision) return;
+      await _flow.poll();
+    } catch (e, st) {
+      debugPrint('[WebLogin] 准备登录页失败: $e\n$st');
+      if (mounted && !_done && revision == _pageRevision) {
+        setState(() {
+          _webViewReady = false;
+          _preparationError = context.l10n.webLoginPreparationFailed;
+        });
+      }
+    } finally {
+      _preparingLogin = false;
     }
   }
 
-  /// 读 sp_dc：多来源各试一遍（cookie 域绑定可能落在 accounts 或 open 上）。
+  /// Checks the egress region (by running a script in the WebView). Returns
+  /// true if loading the sign-in page can proceed; false if it was blocked
+  /// (mainland China egress, notice shown) or the page state has changed.
+  Future<bool> _checkRegion(int revision) async {
+    if (mounted && !_done) setState(() => _regionChecking = true);
+    LoginRegion region;
+    try {
+      region = await _probeRegion();
+    } catch (e) {
+      debugPrint('[WebLogin] 地区检测异常: $e');
+      region = const LoginRegion.unknown();
+    }
+    if (!mounted || _done) return false;
+    if (revision != _pageRevision) {
+      setState(() => _regionChecking = false);
+      return false;
+    }
+    setState(() {
+      _regionChecking = false;
+      _region = region;
+      if (region.isMainlandChina) {
+        _webViewReady = false;
+        _controller = null;
+      }
+    });
+    return !region.isMainlandChina;
+  }
+
+  /// Silent recheck during sign-in: on detecting a switch to a mainland China
+  /// egress, immediately destroys the sign-in WebView (removing it from the
+  /// tree destroys it) and shows a notice.
+  Future<void> _watchRegion() async {
+    if (_done ||
+        _regionSkipped ||
+        _regionChecking ||
+        _preparingLogin ||
+        !_webViewReady ||
+        _flow.stage != WebLoginStage.webSignIn) {
+      return;
+    }
+    final revision = _pageRevision;
+    LoginRegion region;
+    try {
+      region = await _probeRegion();
+    } catch (e) {
+      debugPrint('[WebLogin] 地区复查异常: $e');
+      return;
+    }
+    if (!mounted ||
+        _done ||
+        _regionSkipped ||
+        revision != _pageRevision ||
+        !region.isMainlandChina) {
+      return;
+    }
+    setState(() {
+      _region = region;
+      _webViewReady = false;
+      _controller = null;
+    });
+  }
+
+  void _enterWebView() {
+    setState(() {
+      _sessionRejected = false;
+      _webViewReady = true;
+      _preparationError = null;
+    });
+  }
+
+  /// "Check again": reruns only the region check, then creates the sign-in
+  /// WebView if it passes.
+  Future<void> _recheckRegion() async {
+    if (_regionChecking || _preparingLogin || _done) return;
+    if (!await _checkRegion(_pageRevision)) return;
+    if (!mounted || _done) return;
+    _enterWebView();
+    await _flow.poll();
+  }
+
+  /// "Force skip": no more checks for this session; creates the sign-in
+  /// WebView directly.
+  ///
+  /// Like "Skip the check this time", it only applies in memory: the next
+  /// launch checks again.
+  void _skipRegionCheck() {
+    if (!mounted || _done) return;
+    LoginRegionCheck.skipForThisRun();
+    _regionSkipped = true;
+    _enterWebView();
+    unawaited(_flow.poll());
+  }
+
+  /// "Skip the check this time": during the check, lets the user go in
+  /// without waiting for the result; later rechecks are skipped as well.
+  Future<void> _skipRegionForThisRun() async {
+    if (!mounted || _done) return;
+    LoginRegionCheck.skipForThisRun();
+    _regionSkipped = true;
+    _regionChecking = false;
+    if (!_webViewReady && !_preparingLogin) unawaited(_prepareLoginPage());
+    if (mounted && !_done) setState(() {});
+  }
+
+  /// Reads sp_dc: tries each source in turn (the cookie's domain binding may
+  /// land on accounts or open).
   Future<String?> _readSpDc() async {
+    if (!_webViewReady || _sessionRejected || !mounted || _done) return null;
     final manager = CookieManager.instance(
       webViewEnvironment: EmePlayer.cachedEnvironment,
     );
@@ -170,66 +486,92 @@ class _WebLoginScreenState extends State<WebLoginScreen> {
         final value = cookie?.value?.toString() ?? '';
         if (value.isNotEmpty) return value;
       } catch (_) {
-        // 环境未就绪 / 登录未完成：换下一个来源或下个轮询周期
+        // Environment not ready / sign-in not finished: try the next source
+        // or the next polling cycle
       }
     }
     return null;
   }
 
-  /// 桌面授权页装载进 WebView（被进度浮层盖住，用户无感）。
-  void _loadAuthorizeUrl(Uri url) {
-    if (!mounted || _done) return;
-    setState(() {
-      _revealed = false;
-      _currentUrl = url.toString();
-    });
-    _revealTimer?.cancel();
-    _revealTimer = Timer(_manualFallbackDelay, _revealForManual);
-    _controller?.loadUrl(urlRequest: URLRequest(url: WebUri(url.toString())));
+  /// Requests a token inside the signed-in page (using the browser's network
+  /// stack and cookies); only works same-origin on open.spotify.com.
+  Future<({int status, String body})?> _fetchInPage(Uri uri) async {
+    final controller = _controller;
+    final page = Uri.tryParse(_currentUrl ?? '');
+    if (controller == null || page?.host != uri.host) return null;
+    try {
+      final result = await controller.callAsyncJavaScript(
+        functionBody:
+            "const r = await fetch(url, {credentials: 'include'}); "
+            'return {status: r.status, body: await r.text()};',
+        arguments: {'url': uri.toString()},
+      );
+      final value = result?.value;
+      if (value is! Map) return null;
+      final status = value['status'];
+      final body = value['body'];
+      if (status is! num || body is! String) return null;
+      return (status: status.toInt(), body: body);
+    } catch (e) {
+      debugPrint('[web-login] 页面内铸造失败：$e');
+      return null;
+    }
   }
 
-  /// 自动授权超时兜底：露出 WebView，让用户手动点「同意」。
-  void _revealForManual() {
-    if (!mounted || _done || !_flow.waitingForDesktop) return;
-    setState(() => _revealed = true);
-  }
-
-  /// 同意页自动点击（后台无感完成授权的关键一步）。
+  /// Consent page auto-click (the account authorization confirmation page
+  /// that occasionally appears in the sign-in redirect chain).
   Future<void> _tryAutoApprove() async {
     final controller = _controller;
-    if (controller == null ||
-        _done ||
-        !(_flow.waitingForDesktop || _flow.stage == WebLoginStage.webSignIn))
+    if (controller == null || _done || _flow.stage != WebLoginStage.webSignIn) {
       return;
+    }
     if (!isSpotifyAccountsPageUrl(_currentUrl)) return;
     try {
       await controller.evaluateJavascript(source: kConsentAutoApproveScript);
     } catch (_) {
-      // 页面正处在跳转中，下个周期再试
+      // The page is mid-redirect; try again next cycle
     }
   }
 
   void _onNav(String? url) {
-    if (url == null || _done) return;
+    if (url == null || _done || _sessionRejected || !_webViewReady) return;
     _currentUrl = url;
-    // 回环回调到达 = 授权码已交给本机服务，等 AuthProvider 换完令牌即可
-    if (!isLoopbackRedirect(url)) _tryAutoApprove();
+    _tryAutoApprove();
+  }
+
+  Future<void> _resolveAndroidUserAgent() async {
+    String? raw;
+    try {
+      raw = await InAppWebViewController.getDefaultUserAgent();
+    } catch (_) {
+      raw = null;
+    }
+    _webViewUserAgent = SpotifyAuthConstants.cleanAndroidWebViewUserAgent(raw);
+    final major = SpotifyAuthConstants.chromeMajorVersion(raw);
+    _outdatedWebViewMajor =
+        major != null && major < SpotifyAuthConstants.minLoginWebViewMajor
+        ? major
+        : null;
+    // The user agent carries no account data; logging it lets a shared log
+    // show which WebView build and UA the sign-in page actually used.
+    debugPrint(
+      '[WebLogin] WebView UA: default=${raw ?? '<unavailable>'} '
+      'used=$_webViewUserAgent',
+    );
   }
 
   // ---------------------------------------------------------------------------
-  // 界面
+  // UI
   // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
     final stage = _flow.stage;
-    final showOverlay =
-        !_revealed &&
-        (stage == WebLoginStage.preparing ||
-            stage == WebLoginStage.desktopAuthorize);
+    final showOverlay = !_regionBlocked && stage == WebLoginStage.preparing;
 
     final media = MediaQuery.of(context);
     final macInset = DesktopWindow.macNativeWindow ? 28.0 : 0.0;
+    final captionInset = WindowFrame.floatingButtonsWidthOf(context);
     final scaffold = Scaffold(
       appBar: AppBar(
         title: Text(context.l10n.webLoginTitle),
@@ -241,52 +583,115 @@ class _WebLoginScreenState extends State<WebLoginScreen> {
           tooltip: context.l10n.commonClose,
           onPressed: () => _finish(null),
         ),
+        actions: [
+          if (stage == WebLoginStage.webSignIn || stage == WebLoginStage.failed)
+            TextButton(
+              onPressed: _openManualLogin,
+              child: Text(context.l10n.manualLoginEntry),
+            ),
+          // Wide Windows / Linux windows: the window buttons float over the
+          // top-right corner (see WindowFrame), so actions stay left of them
+          if (captionInset > 0) SizedBox(width: captionInset),
+        ],
       ),
       body: Column(
         children: [
           if (stage != WebLoginStage.done)
-            const LinearProgressIndicator(minHeight: 2),
-          if (stage == WebLoginStage.webSignIn) const _GoogleAccountHint(),
-          if (_flow.notice != null)
-            _NoticeBar(text: _flow.notice!, icon: Icons.info_outline_rounded),
-          if (stage == WebLoginStage.failed)
+            const FlutifyLinearProgress(thickness: 4),
+          if (stage == WebLoginStage.webSignIn) const _SocialAccountHint(),
+          if (stage == WebLoginStage.webSignIn && _outdatedWebViewMajor != null)
             _NoticeBar(
-              text: _flow.error ?? context.l10n.loginFailed,
+              text: context.l10n.webLoginOldWebViewHint(
+                '$_outdatedWebViewMajor',
+              ),
+              icon: Icons.system_update_rounded,
+              actionLabel: context.l10n.webLoginSetPassword,
+              onAction: _openPasswordReset,
+            ),
+          if (_flow.noticeIssue != null)
+            _NoticeBar(
+              text: _issueText(context.l10n, _flow.noticeIssue!),
+              icon: Icons.info_outline_rounded,
+            ),
+          if (stage == WebLoginStage.failed || _preparationError != null)
+            _NoticeBar(
+              text:
+                  _preparationError ??
+                  (_flow.errorIssue == null
+                      ? context.l10n.loginFailed
+                      : _issueText(context.l10n, _flow.errorIssue!)),
               icon: Icons.error_outline_rounded,
               actionLabel: context.l10n.commonRetry,
-              onAction: () => _flow.retry(),
-            ),
-          if (_revealed && _flow.waitingForDesktop)
-            _NoticeBar(
-              text: context.l10n.webLoginConsentHint,
-              icon: Icons.touch_app_rounded,
+              onAction: _retry,
             ),
           Expanded(
             child: Stack(
               children: [
-                InAppWebView(
-                  // 复用 EME 的自定义环境：同一用户数据目录只允许一个环境实例，
-                  // 不传会触发插件再建环境（ERROR_INVALID_STATE）导致 WebView 创建失败
-                  webViewEnvironment: EmePlayer.cachedEnvironment,
-                  initialUrlRequest: URLRequest(
-                    url: WebUri(
-                      'https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F',
+                if (_webViewReady && !_sessionRejected)
+                  InAppWebView(
+                    // Reuse EME's custom environment: only one environment
+                    // instance is allowed per user data directory; not
+                    // passing it makes the plugin create another environment
+                    // (ERROR_INVALID_STATE) and WebView creation fails
+                    webViewEnvironment: EmePlayer.cachedEnvironment,
+                    initialUrlRequest: URLRequest(
+                      url: WebUri(
+                        'https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F',
+                      ),
                     ),
+                    initialUserScripts: UnmodifiableListView<UserScript>([
+                      UserScript(
+                        source: _kAccountsFetchErrorLogScript,
+                        injectionTime:
+                            UserScriptInjectionTime.AT_DOCUMENT_START,
+                      ),
+                    ]),
+                    initialSettings: InAppWebViewSettings(
+                      disableContextMenu: true,
+                      supportZoom: false,
+                      thirdPartyCookiesEnabled: true,
+                      userAgent: _webViewUserAgent,
+                      supportMultipleWindows: _androidPopups,
+                      javaScriptCanOpenWindowsAutomatically: _androidPopups,
+                    ),
+                    onCreateWindow: _androidPopups
+                        ? (_, action) => _openPopup(action)
+                        : null,
+                    onWebViewCreated: (controller) => _controller = controller,
+                    onReceivedError: (_, request, error) =>
+                        WebViewErrorLogger.logResourceError(
+                          scope: 'WebLogin',
+                          request: request,
+                          error: error,
+                        ),
+                    onReceivedHttpError: (_, request, errorResponse) =>
+                        WebViewErrorLogger.logHttpError(
+                          scope: 'WebLogin',
+                          request: request,
+                          errorResponse: errorResponse,
+                        ),
+                    onConsoleMessage: (_, message) =>
+                        WebViewErrorLogger.logConsoleError(
+                          scope: 'WebLogin',
+                          message: message,
+                        ),
+                    onUpdateVisitedHistory: (_, url, _) =>
+                        _onNav(url?.toString()),
+                    onLoadStop: (_, url) => _onNav(url?.toString()),
                   ),
-                  initialSettings: InAppWebViewSettings(
-                    disableContextMenu: true,
-                    supportZoom: false,
-                    // 伪装成纯 Chrome（去掉 WebView2 的 Edg 标识）：Google 按 UA 封嵌入
-                    // WebView（disallowed_useragent），伪装后有概率直接放行 Google 登录
-                    userAgent:
-                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36',
+                if (showOverlay)
+                  _ProgressOverlay(
+                    stage: stage,
+                    checkingRegion: _regionChecking,
+                    onSkipRegion: _skipRegionForThisRun,
                   ),
-                  onWebViewCreated: (controller) => _controller = controller,
-                  onUpdateVisitedHistory: (_, url, _) =>
-                      _onNav(url?.toString()),
-                  onLoadStop: (_, url) => _onNav(url?.toString()),
-                ),
-                if (showOverlay) _ProgressOverlay(stage: stage),
+                if (_regionBlocked)
+                  _RegionBlockedView(
+                    code: _region?.code ?? '',
+                    checking: _regionChecking,
+                    onRecheck: _recheckRegion,
+                    onSkip: _skipRegionCheck,
+                  ),
               ],
             ),
           ),
@@ -303,45 +708,120 @@ class _WebLoginScreenState extends State<WebLoginScreen> {
   }
 }
 
-/// 后台收尾阶段盖住 WebView 的进度浮层：用户只看到「登录完成，正在收尾」。
+/// A window opened by the sign-in page (Apple / Google sign-in popup),
+/// shown on its own page; it closes when the page calls `window.close()`.
+/// It shares the cookie store with the sign-in WebView, so the session it
+/// creates is picked up by the normal sp_dc polling.
+class _LoginPopupPage extends StatelessWidget {
+  final CreateWindowAction action;
+  final String userAgent;
+  const _LoginPopupPage({required this.action, required this.userAgent});
+
+  @override
+  Widget build(BuildContext context) {
+    void close() {
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return;
+      final navigator = Navigator.of(context, rootNavigator: true);
+      if (route.isCurrent) {
+        navigator.pop();
+      } else {
+        navigator.removeRoute(route);
+      }
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(context.l10n.webLoginPopupTitle),
+        leading: IconButton(
+          icon: const Icon(Icons.close_rounded),
+          tooltip: context.l10n.commonClose,
+          onPressed: close,
+        ),
+      ),
+      body: InAppWebView(
+        windowId: action.windowId,
+        webViewEnvironment: EmePlayer.cachedEnvironment,
+        initialSettings: InAppWebViewSettings(
+          disableContextMenu: true,
+          supportZoom: false,
+          thirdPartyCookiesEnabled: true,
+          userAgent: userAgent,
+        ),
+        onCloseWindow: (_) => close(),
+        onReceivedError: (_, request, error) =>
+            WebViewErrorLogger.logResourceError(
+              scope: 'WebLoginPopup',
+              request: request,
+              error: error,
+            ),
+        onConsoleMessage: (_, message) => WebViewErrorLogger.logConsoleError(
+          scope: 'WebLoginPopup',
+          message: message,
+        ),
+      ),
+    );
+  }
+}
+
+/// Progress overlay covering the WebView during the background wrap-up: the
+/// user only sees "Signed in, finishing up".
 class _ProgressOverlay extends StatelessWidget {
   final WebLoginStage stage;
-  const _ProgressOverlay({required this.stage});
+
+  /// Checking the egress region (before the sign-in page loads).
+  final bool checkingRegion;
+
+  /// Gave up waiting during the check: no more checks for this session; the
+  /// sign-in page loads directly.
+  final VoidCallback? onSkipRegion;
+  const _ProgressOverlay({
+    required this.stage,
+    this.checkingRegion = false,
+    this.onSkipRegion,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final text = switch (stage) {
-      WebLoginStage.preparing => context.l10n.webLoginPreparing,
-      WebLoginStage.desktopAuthorize => context.l10n.webLoginAuthorizing,
-      _ => context.l10n.webLoginFinishing,
-    };
+    final text = checkingRegion
+        ? context.l10n.webLoginRegionChecking
+        : switch (stage) {
+            WebLoginStage.preparing => context.l10n.webLoginPreparing,
+            _ => context.l10n.webLoginFinishing,
+          };
     return Positioned.fill(
       child: ColoredBox(
         color: colorScheme.surface,
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const SizedBox(
-              width: 48,
-              height: 48,
-              child: CircularProgressIndicator(strokeWidth: 4),
-            ),
+            const FlutifyLoadingIndicator(),
             const SizedBox(height: 24),
             Text(
               text,
               style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+                fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 8),
             Text(
-              context.l10n.webLoginBackgroundHint,
+              checkingRegion
+                  ? context.l10n.webLoginRegionCheckingHint
+                  : context.l10n.webLoginBackgroundHint,
+              textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: colorScheme.onSurfaceVariant,
               ),
             ),
+            if (checkingRegion && onSkipRegion != null) ...[
+              const SizedBox(height: 20),
+              AppButton.text(
+                onPressed: onSkipRegion,
+                child: Text(context.l10n.webLoginRegionSkipThisRun),
+              ),
+            ],
           ],
         ),
       ),
@@ -349,9 +829,102 @@ class _ProgressOverlay extends StatelessWidget {
   }
 }
 
-/// Google 账号提示：Google 注册的账号在本页用「邮箱 + 密码」登录。
-class _GoogleAccountHint extends StatelessWidget {
-  const _GoogleAccountHint();
+/// Notice covering the whole page after a mainland China egress is detected
+/// (the sign-in WebView has already been destroyed by then).
+class _RegionBlockedView extends StatelessWidget {
+  final String code;
+  final bool checking;
+  final VoidCallback onRecheck;
+  final VoidCallback onSkip;
+  const _RegionBlockedView({
+    required this.code,
+    required this.checking,
+    required this.onRecheck,
+    required this.onSkip,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final l10n = context.l10n;
+    return Positioned.fill(
+      child: ColoredBox(
+        color: colorScheme.surface,
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.public_off_rounded,
+                    size: 56,
+                    color: colorScheme.error,
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    l10n.webLoginRegionBlockedTitle,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    code,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: colorScheme.error,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    l10n.webLoginRegionBlockedBody,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  AppButton.icon(
+                    style: M3EButtonStyle.filled,
+                    onPressed: checking ? null : onRecheck,
+                    icon: checking
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: FlutifySpinner(size: 16),
+                          )
+                        : const Icon(Icons.refresh_rounded),
+                    label: Text(
+                      checking
+                          ? l10n.webLoginRegionChecking
+                          : l10n.webLoginRegionRecheck,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  AppButton.text(
+                    onPressed: checking ? null : onSkip,
+                    child: Text(l10n.webLoginRegionForceSkip),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Account notice: accounts registered with Google or Apple sign in on this
+/// page with "email + password".
+class _SocialAccountHint extends StatelessWidget {
+  const _SocialAccountHint();
 
   @override
   Widget build(BuildContext context) {
@@ -371,7 +944,7 @@ class _GoogleAccountHint extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              context.l10n.webLoginGoogleHint,
+              context.l10n.webLoginSocialHint,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
               ),
@@ -383,7 +956,7 @@ class _GoogleAccountHint extends StatelessWidget {
   }
 }
 
-/// 顶部信息条（非致命提示 / 错误 + 动作）。
+/// Top info bar (non-fatal notice / error + action).
 class _NoticeBar extends StatelessWidget {
   final String text;
   final IconData icon;
@@ -417,9 +990,22 @@ class _NoticeBar extends StatelessWidget {
             ),
           ),
           if (actionLabel != null)
-            TextButton(onPressed: onAction, child: Text(actionLabel!)),
+            AppButton.text(onPressed: onAction, child: Text(actionLabel!)),
         ],
       ),
     );
   }
 }
+
+/// Localized messages for sign-in flow problems.
+String _issueText(AppLocalizations l10n, WebLoginIssue issue) =>
+    switch (issue.kind) {
+      WebLoginIssueKind.saveSessionFailed => l10n.webLoginSaveSessionFailed(
+        issue.detail,
+      ),
+      WebLoginIssueKind.sessionRejected => l10n.webLoginSessionRejected,
+      WebLoginIssueKind.tlsIntercepted => l10n.webLoginTlsIntercepted(
+        issue.detail,
+      ),
+      WebLoginIssueKind.tokenPending => l10n.webLoginTokenPending(issue.detail),
+    };

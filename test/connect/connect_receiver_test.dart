@@ -1,16 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutify_app/models/playback_state.dart';
 import 'package:flutify_app/models/playback_context.dart';
+import 'package:flutify_app/models/playback_state.dart';
 import 'package:flutify_app/models/track.dart';
 import 'package:flutify_app/providers/playback_provider.dart';
 import 'package:flutify_app/services/connect/dealer_client.dart';
 import 'package:flutify_app/services/connect/receiver/connect_receiver.dart';
 import 'package:flutify_app/services/connect/receiver/playback_receiver_host.dart';
 import 'package:flutify_app/services/connect/receiver/track_playback_state.dart';
-import 'package:flutify_app/services/storage_service.dart';
 import 'package:flutify_app/services/protocol/track_audio_loader.dart';
+import 'package:flutify_app/services/storage_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -99,6 +99,7 @@ void main() {
   late _DelayedLoader loader;
   Future<http.Response> Function(http.Request)? report;
   Future<http.Response> Function(http.Request)? registration;
+  Future<http.Response> Function(http.Request)? conflict;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -106,7 +107,7 @@ void main() {
     loader = _DelayedLoader();
     playback = PlaybackProvider(
       audio,
-      await StorageService.init(),
+      (await StorageService.init()).playback,
       audioLoader: loader,
     );
     host = PlaybackReceiverHost(
@@ -116,6 +117,7 @@ void main() {
     server = FakeDealerServer();
     report = null;
     registration = null;
+    conflict = null;
     final client = MockClient((r) async {
       if (r.url.host == 'clienttoken.spotify.com') {
         return http.Response(
@@ -124,6 +126,9 @@ void main() {
           }),
           200,
         );
+      }
+      if (r.method == 'POST' && r.url.path.endsWith('/state_conflict')) {
+        return conflict?.call(r) ?? http.Response('{"commands":[]}', 200);
       }
       if (r.method == 'POST') {
         return registration?.call(r) ??
@@ -175,7 +180,7 @@ void main() {
       'type': 'replace_state',
       'state_machine': value,
       'state_ref': {'state_index': 0, 'paused': paused},
-      if (seek != null) 'seek_to': seek,
+      'seek_to': ?seek,
     });
   }
 
@@ -612,6 +617,33 @@ void main() {
   );
 
   test(
+    'a pending user play holds handover so the previous track cannot override it',
+    () async {
+      var attempts = 0;
+      host.handOver = (_) async {
+        attempts++;
+        return true;
+      };
+      final release = host.holdHandOver();
+      final m = TpStateMachine.fromJson(machine(['a']))!;
+      await host.load(m, [0], positionMs: 0, paused: false);
+      audio.stateController.add(PlayerState(true, ProcessingState.ready));
+      // Registration just finished: this device is still playing and the
+      // receiver is not active; normally a handoff would happen here
+      host.onReceiverRegistered();
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(host.handOverHeld, isTrue);
+      expect(attempts, 0);
+
+      release();
+      release(); // Releasing twice has no side effects
+      expect(host.handOverHeld, isFalse);
+      host.onReceiverRegistered();
+      await until(() => attempts == 1);
+    },
+  );
+
+  test(
     'handover retries are bounded and registration can recover the same track',
     () async {
       var attempts = 0;
@@ -747,5 +779,68 @@ void main() {
     await until(() => reports.any((r) => r['debug_source'] == 'state_clear'));
     expect(receiver.isActive, isFalse);
     expect(reports.last['state_ref'], isNull);
+  });
+
+  group('prev_state_ref（与官方 Web Player 一致）', () {
+    const current = {
+      'state_machine_id': 'a-b',
+      'state_id': 'a',
+      'paused': false,
+    };
+
+    Future<void> playAB() async {
+      replace(['a', 'b']);
+      await until(() => receiver.isActive && audio.isPlaying);
+    }
+
+    test('与本机当前状态一致：照常执行（转走 = 清空并停止）', () async {
+      await playAB();
+      server.channels.last.pushJson('hm://track-playback/v1/command', {
+        'type': 'replace_state',
+        'prev_state_ref': current,
+        'state_ref': null,
+      });
+      await until(() => !receiver.isActive && !audio.isPlaying);
+    });
+
+    test('基于过期状态：拒绝并经 state_conflict 执行服务端给的命令', () async {
+      final bodies = <Map<String, dynamic>>[];
+      conflict = (request) async {
+        bodies.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return http.Response(
+          jsonEncode({
+            'commands': [
+              {
+                'type': 'replace_state',
+                'prev_state_ref': current,
+                'state_ref': null,
+              },
+            ],
+          }),
+          200,
+        );
+      };
+      await playAB();
+      server.channels.last.pushJson('hm://track-playback/v1/command', {
+        'type': 'replace_state',
+        'prev_state_ref': {
+          'state_machine_id': 'old',
+          'state_id': 'x',
+          'paused': false,
+        },
+        'state_machine': machine(['c']),
+        'state_ref': {'state_index': 0, 'paused': true},
+      });
+      await until(() => !receiver.isActive && !audio.isPlaying);
+
+      // The stale command was not executed (did not switch to c)
+      expect(playback.currentTrack?.id, 'a');
+      expect(bodies, hasLength(1));
+      expect(bodies.single['state_ref'], current);
+      expect(bodies.single['rejected_state_refs'], [
+        {'state_machine_id': 'c', 'state_id': 'c', 'paused': true},
+      ]);
+      expect(bodies.single['seq_nums'], hasLength(1));
+    });
   });
 }
