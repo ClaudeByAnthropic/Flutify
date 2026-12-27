@@ -11,6 +11,13 @@ import '../../core/platform/flutify_platform.dart';
 import '../../core/rust_core.dart';
 import '../../src/rust/api/backend.dart' as rust;
 import '../audio/audio_engine.dart';
+import '../media_controls/system_media_controls.dart'
+    show
+        MediaButton,
+        MediaButtonEvent,
+        MediaControlEvent,
+        MediaSeekEvent,
+        MediaTrackInfo;
 import 'chrome/linux_chrome.dart';
 import 'eme_loopback_server.dart';
 import 'eme_page_html.dart';
@@ -44,7 +51,9 @@ class EmePlayer {
     httpClient: _httpClient,
     isDisposed: () => _disposed,
     playGen: () => _playGen,
-    emePageHtml: () => emePageHtml,
+    emePageHtml: () => Platform.isIOS
+        ? emePageHtml.replaceFirst('<html>', '<html data-ios>')
+        : emePageHtml,
     hlsJsSource: () => hlsJsSource,
     localM3u8: () => _localM3u8,
     audioFile: () => _audioFile,
@@ -63,6 +72,60 @@ class EmePlayer {
       _stateController.add(EmePlayerState.error);
     },
   );
+  int _metadataRevision = 0;
+  MediaTrackInfo? _nowPlaying;
+
+  void updateNowPlaying(MediaTrackInfo? track, String? artworkPath) {
+    if (_disposed) return;
+    _nowPlaying = track;
+    _metadataRevision++;
+    _loopback.setArtwork(_metadataRevision, artworkPath);
+    final controller = _controller;
+    if (controller != null && _pageReady.isCompleted) {
+      unawaited(_syncNowPlaying(controller));
+    }
+  }
+
+  // Metadata is best-effort. A page rebuild replays the latest snapshot,
+  // and an unavailable media session must never interrupt audio playback.
+  Future<void> _syncNowPlaying(InAppWebViewController controller) async {
+    final track = _nowPlaying;
+    try {
+      await controller
+          .callAsyncJavaScript(
+            functionBody: 'window.flutifyNowPlaying(metadata); return true;',
+            arguments: {
+              'metadata': {
+                'revision': _metadataRevision,
+                'title': track?.title ?? '',
+                'artist': track?.artist ?? '',
+                'album': track?.album ?? '',
+                'artwork': _loopback.artworkPath ?? '',
+              },
+            },
+          )
+          .timeout(controlTimeout);
+    } catch (_) {
+      debugPrint('[ios-media] metadata update unavailable');
+    }
+  }
+
+  /// Refresh only the existing session. A suspended page must not block
+  /// playback or be considered stalled just because Control Center opened.
+  Future<void> refreshIosMediaControls() async {
+    final controller = _controller;
+    if (_disposed || controller == null || !_pageReady.isCompleted) return;
+    try {
+      await controller
+          .evaluateJavascript(
+            source: 'window.flutifyRefreshMediaControls($_playGen)',
+          )
+          .timeout(controlTimeout);
+    } catch (_) {
+      // The next playing event will restore the handlers on the active page.
+    }
+  }
+
   InAppWebViewController? _controller;
   HeadlessInAppWebView? _headless;
 
@@ -99,6 +162,9 @@ class EmePlayer {
   /// window). Control commands are dropped, and the next [play] rebuilds the
   /// WebView first.
   bool _webViewStalled = false;
+  bool _syncingPosition = false;
+  bool _hasPlayedOnIos = false;
+  bool _rebindBeforePlay = false;
 
   /// License requests rate-limited in a row, with nothing played in between.
   int _throttledInARow = 0;
@@ -162,6 +228,9 @@ class EmePlayer {
   final _positionController = StreamController<Duration>.broadcast();
   final _durationController = StreamController<Duration>.broadcast();
   final _stateController = StreamController<EmePlayerState>.broadcast();
+  final _mediaControls = StreamController<MediaControlEvent>.broadcast();
+
+  Stream<MediaControlEvent> get mediaControlEvents => _mediaControls.stream;
 
   Stream<Duration> get positionStream => _positionController.stream;
   Stream<Duration> get durationStream => _durationController.stream;
@@ -317,14 +386,14 @@ class EmePlayer {
     }();
   }
 
-  /// Initializes: starts the local HTTP server. Must be awaited before
-  /// [buildHiddenView] is mounted.
+  /// Prepares the local HTTP server ahead of playback when needed.
   Future<void> init() => _ensureServer();
 
   /// Starts a headless WebView2 (outside the widget tree → window resizing /
   /// layout changes don't affect playback, and there's zero rendering cost).
-  /// Call once after [init].
   Future<void> start() async {
+    await _ensureServer();
+    if (_disposed) return;
     // Linux has no flutter_inappwebview: use the system Chrome (with
     // Widevine) + CDP instead.
     if (Platform.isLinux) return _startChrome();
@@ -332,17 +401,25 @@ class EmePlayer {
     // Callbacks only accept pages of their own generation: a late load event
     // from the old WebView after a rebuild must not mark the new page ready
     final ready = _pageReady;
+    // WebKit can fail before run() returns. The playback waiter below
+    // still receives the error even if no listener was attached yet.
+    ready.future.ignore();
     final headless = HeadlessInAppWebView(
       webViewEnvironment: cachedEnvironment,
       initialUrlRequest: URLRequest(url: WebUri('$_origin/eme')),
       initialSettings: InAppWebViewSettings(
         mediaPlaybackRequiresUserGesture: false,
+        allowsInlineMediaPlayback: Platform.isIOS,
       ),
       onWebViewCreated: (controller) {
+        if (_disposed || !identical(ready, _pageReady)) return;
         _controller = controller;
         controller.addJavaScriptHandler(
           handlerName: 'emeEvent',
-          callback: _onJsEvent,
+          callback: (args) {
+            if (identical(ready, _pageReady)) _onJsEvent(args);
+            return null;
+          },
         );
       },
       // Android WebView: Widevine needs the app to explicitly grant "protected
@@ -366,7 +443,11 @@ class EmePlayer {
         );
       },
       onLoadStop: (controller, _) {
+        if (_disposed || !identical(ready, _pageReady)) return;
         if (!ready.isCompleted) ready.complete();
+        if (Platform.isIOS && identical(ready, _pageReady)) {
+          unawaited(_syncNowPlaying(controller));
+        }
         _live.add(this);
         unawaited(
           _allowOutputSelection(controller).then((_) => _applyOutputLabel()),
@@ -374,7 +455,9 @@ class EmePlayer {
       },
       onReceivedError: (_, request, error) {
         if ((request.isForMainFrame ?? true) && !ready.isCompleted) {
-          ready.completeError(StateError('EME 页加载失败：${error.description}'));
+          ready.completeError(
+            _PlayerPageLoadError(error.type, error.description),
+          );
         }
       },
       onConsoleMessage: (_, msg) {
@@ -446,6 +529,7 @@ class EmePlayer {
   Future<void> _restartWebView() async {
     if (Platform.isLinux) return _restartChrome();
     final old = _headless;
+    _fairPlayUnavailable = false;
     _headless = null;
     _controller = null;
     _pageReady = Completer<void>();
@@ -532,11 +616,13 @@ class EmePlayer {
     _certFetcher = certFetcher;
     _audioFile = m4a;
     _fairPlayMode = fairPlay;
-    _localM3u8 = _localizeM3u8(
-      m3u8,
-      fairPlay: fairPlay,
-      fileIdHex: fairPlayFileId,
-    );
+    if (_rebindBeforePlay) {
+      debugPrint('[ios-hls] 未收到播放清单请求，重建本机服务与播放页');
+      await _loopback.rebind();
+      if (_disposed || gen != _playGen) return;
+      _rebindBeforePlay = false;
+      _webViewStalled = true;
+    }
     if (_webViewStalled || _rebuildAfterThrottle) {
       final why = _webViewStalled ? '页面上次未响应' : '限流一直没解除';
       debugPrint('[eme] $why，重建 WebView/Chrome 页面');
@@ -544,8 +630,28 @@ class EmePlayer {
       _rebuildAfterThrottle = false;
       await _restartWebView();
     }
-    await _ensurePageReady();
+    try {
+      await _ensurePageReady();
+    } on _PlayerPageLoadError catch (error) {
+      if (!Platform.isIOS || !error.connectionFailed) rethrow;
+      if (_disposed || gen != _playGen) return;
+      // Retry the local page once, before starting any media requests.
+      // Rebuilding the WebView alone would reuse the same failed listener.
+      debugPrint('[eme] 本机播放页连接失败（${error.type}），重新绑定并重试');
+      await _loopback.rebind();
+      if (_disposed || gen != _playGen) return;
+      await _restartWebView();
+      await _ensurePageReady();
+      _webViewStalled = false;
+    }
     if (_disposed || gen != _playGen) return;
+    // A fresh listener has a new port. Build the playlist only after the
+    // page and its origin have settled.
+    _localM3u8 = _localizeM3u8(
+      m3u8,
+      fairPlay: fairPlay,
+      fileIdHex: fairPlayFileId,
+    );
 
     // FairPlay uses WebKit's native HLS + legacy EME (webkitneedkey), not
     // hls.js/MSE: on the MSE path the system requests keys by sample KID, and
@@ -553,27 +659,41 @@ class EmePlayer {
     // bare file_id (always 500). Native HLS key requests match samples by the
     // playlist's skd:// URI, and the page fills in the content ID itself, so
     // both ends line up.
-    final options =
-        '$_wantsPlay, $_intentRevision, ${(initialPosition?.inMilliseconds ?? 0) / 1000}';
-    final fn = fairPlay
-        ? 'emePlayNativeFps($gen, ${jsonEncode(fairPlayFileId)}, $options)'
-        : 'emePlayHls(false, $gen, $options)';
-    // Volume first: the new audio element picks up the volume the page
-    // remembered, so it doesn't start at the default 100%
-    final v = await _callAsync('emeSetVolume($_volume); return await $fn;')
-        .timeout(
-          pageReadyTimeout,
-          onTimeout: () {
-            _webViewStalled = true;
-            throw const EmePlaybackException('全曲播放启动超时（页面 JS 未响应）');
-          },
-        );
-    if (_disposed || gen != _playGen) return;
-    debugPrint('[eme] $fn 结果: $v');
-    if (v is String && v.startsWith('ERR:')) {
-      // 'ERR:NOFPS:': this device's WebKit lacks the legacy FairPlay
-      // (WebKitMediaKeys) that playback actually uses; retrying is pointless
+    for (var attempt = 0; ; attempt++) {
+      final options =
+          '$_wantsPlay, $_intentRevision, ${(initialPosition?.inMilliseconds ?? 0) / 1000}';
+      final fn = fairPlay
+          ? 'emePlayNativeFps($gen, ${jsonEncode(fairPlayFileId)}, $options)'
+          : 'emePlayHls(false, $gen, $options)';
+      // Volume first: the new audio element picks up the volume the page
+      // remembered, so it doesn't start at the default 100%
+      final v = await _callAsync('emeSetVolume($_volume); return await $fn;')
+          .timeout(
+            pageReadyTimeout,
+            onTimeout: () {
+              _webViewStalled = true;
+              throw const EmePlaybackException('全曲播放启动超时（页面 JS 未响应）');
+            },
+          );
+      if (_disposed || gen != _playGen) return;
+      debugPrint('[eme] 播放页启动 gen=$gen 结果: $v');
+      if (v is! String || !v.startsWith('ERR:')) return;
       final noFairPlay = v.startsWith('ERR:NOFPS:');
+      if (noFairPlay && Platform.isIOS && _hasPlayedOnIos) {
+        // A replacement WKWebView can report a different capability from
+        // the page that just played. Recheck in one fresh page, before any
+        // media requests. Keep both the generation and latest pause intent.
+        _webViewStalled = true;
+        if (attempt == 0) {
+          debugPrint('[ios-hls] 新播放页能力与上次播放不一致，重建一次');
+          await _restartWebView();
+          if (_disposed || gen != _playGen) return;
+          await _ensurePageReady();
+          if (_disposed || gen != _playGen) return;
+          _webViewStalled = false;
+          continue;
+        }
+      }
       if (noFairPlay) _fairPlayUnavailable = true;
       throw EmePlaybackException(
         'EME 播放启动失败：$v',
@@ -694,7 +814,29 @@ class EmePlayer {
 
   Future<void> seek(Duration pos) =>
       _js('emeSeek(${(pos.inMilliseconds / 1000).toStringAsFixed(3)})');
-  Future<void> syncPosition() => _js('emeSyncPosition($_playGen)');
+  Future<void> syncPosition() async {
+    if (!Platform.isIOS) return _js('emeSyncPosition($_playGen)');
+    // iOS can suspend the progress probe even while audio is playing.
+    // A late read must never disable controls or invalidate the whole page.
+    final controller = _controller;
+    if (_syncingPosition ||
+        controller == null ||
+        _disposed ||
+        !_pageReady.isCompleted) {
+      return;
+    }
+    _syncingPosition = true;
+    try {
+      await controller
+          .evaluateJavascript(source: 'emeSyncPosition($_playGen)')
+          .timeout(controlTimeout);
+    } catch (_) {
+      // The next timeupdate or foreground poll will refresh the position.
+    } finally {
+      _syncingPosition = false;
+    }
+  }
+
   Future<void> setVolume(double v) {
     _volume = v.clamp(0.0, 1.0);
     return _js('emeSetVolume($_volume)');
@@ -761,6 +903,7 @@ class EmePlayer {
       return;
     }
     final c = _controller;
+    final generation = _playGen;
     // The page has been judged stuck: drop control commands (they can't run
     // anyway); the next play rebuilds the WebView
     if (c == null || _webViewStalled) return;
@@ -773,6 +916,12 @@ class EmePlayer {
       await _pageReady.future.timeout(pageReadyTimeout);
       await c.evaluateJavascript(source: source).timeout(controlTimeout);
     } on TimeoutException {
+      if (!identical(c, _controller) || generation != _playGen) return;
+      if (Platform.isIOS &&
+          (source.startsWith('emeSetVolume(') ||
+              source.startsWith('emeSetSink('))) {
+        return;
+      }
       // A track change awaits a pause first: when the page is stuck we can
       // only let it through on timeout, otherwise even podcasts / local files
       // couldn't play
@@ -803,6 +952,26 @@ class EmePlayer {
       return;
     }
     switch (ev['type']) {
+      case 'mediaControl':
+        if (gen != _playGen || _playGen == 0) return;
+        if (ev['action'] == 'nexttrack' || ev['action'] == 'previoustrack') {
+          debugPrint('[ios-controls] ${ev['action']} gen=$_playGen');
+        }
+        final button = switch (ev['action']) {
+          'previoustrack' => MediaButton.previous,
+          'nexttrack' => MediaButton.next,
+          'play' => MediaButton.play,
+          'pause' => MediaButton.pause,
+          _ => null,
+        };
+        if (button != null) {
+          _mediaControls.add(MediaButtonEvent(button));
+        } else if (ev['action'] == 'seekto') {
+          final seconds = ev['seconds'];
+          if (seconds is! num || !seconds.isFinite || seconds < 0) return;
+          final position = Duration(milliseconds: (seconds * 1000).round());
+          _mediaControls.add(MediaSeekEvent(position));
+        }
       case 'position':
         _position = Duration(
           milliseconds: ((ev['position'] ?? 0) * 1000).round(),
@@ -817,6 +986,10 @@ class EmePlayer {
         }
         _positionController.add(_position);
       case 'playing':
+        if (Platform.isIOS && _fairPlayMode) {
+          _hasPlayedOnIos = true;
+          _fairPlayUnavailable = false;
+        }
         _throttledInARow = 0;
         _stateController.add(EmePlayerState.playing);
       case 'buffering':
@@ -828,6 +1001,13 @@ class EmePlayer {
         debugPrint('[eme] 播放错误: $msg');
         // The proxy failure already recorded a more specific cause (license /
         // certificate); keep the first one
+        if (lastError == null &&
+            gen == _playGen &&
+            _fairPlayMode &&
+            _loopback.failedBeforePlaylist(msg)) {
+          _rebindBeforePlay = true;
+          lastError = LocalPlaylistException(msg);
+        }
         lastError ??= _classifyError(msg);
         _stateController.add(EmePlayerState.error);
       case 'widevineUnavailable':
@@ -870,6 +1050,7 @@ class EmePlayer {
     _live.remove(this);
     if (_disposed) return;
     _disposed = true;
+    unawaited(_mediaControls.close());
     await stop();
     await _headless?.dispose();
     _headless = null;
@@ -883,3 +1064,17 @@ class EmePlayer {
 }
 
 enum EmePlayerState { playing, paused, buffering, ended, error }
+
+class _PlayerPageLoadError extends StateError {
+  _PlayerPageLoadError(this.type, String description)
+    : super('EME 页加载失败（$type）：$description');
+
+  final WebResourceErrorType type;
+
+  bool get connectionFailed =>
+      type == WebResourceErrorType.CANNOT_CONNECT_TO_HOST ||
+      type == WebResourceErrorType.HOST_LOOKUP ||
+      type == WebResourceErrorType.NETWORK_CONNECTION_LOST ||
+      type ==
+          WebResourceErrorType.APP_TRANSPORT_SECURITY_REQUIRES_SECURE_CONNECTION;
+}
